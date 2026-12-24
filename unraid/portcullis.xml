@@ -1,0 +1,23 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>Portcullis</Name>
+  <Repository>ghcr.io/blujay8teen/portcullis:latest</Repository>
+  <Registry>https://github.com/blujay8teen/portcullis/pkgs/container/portcullis</Registry>
+  <Network>bridge</Network>
+  <Shell>sh</Shell>
+  <Privileged>false</Privileged>
+  <Project>https://github.com/blujay8teen/portcullis</Project>
+  <Overview>Reverse proxy and port forward manager with security built in: geofilter, automatic HTTPS, automatic bans, blocklists, attack filter, access lists and alerts. After starting it, open the log to find your setup code. On your router, forward port 80 to the HTTP port below and port 443 to the HTTPS port.</Overview>
+  <Category>Network:Proxy Security: Network:Web</Category>
+  <WebUI>https://[IP]:[PORT:8181]/</WebUI>
+  <Icon>https://raw.githubusercontent.com/blujay8teen/portcullis/main/unraid/icon.png</Icon>
+  <ExtraParams>--read-only --cap-drop=ALL --cap-add=CHOWN --cap-add=DAC_OVERRIDE --cap-add=SETUID --cap-add=SETGID --security-opt=no-new-privileges:true --stop-timeout=15</ExtraParams>
+  <Config Name="Admin page" Target="8181" Default="2181" Mode="tcp" Description="The page where you manage everything. Never forward this port on your router." Type="Port" Display="always" Required="true" Mask="false">2181</Config>
+  <Config Name="HTTP port" Target="8080" Default="2080" Mode="tcp" Description="On your router, forward port 80 to this port." Type="Port" Display="always" Required="true" Mask="false">2080</Config>
+  <Config Name="HTTPS port" Target="8443" Default="2443" Mode="tcp" Description="On your router, forward port 443 to this port." Type="Port" Display="always" Required="true" Mask="false">2443</Config>
+  <Config Name="Data" Target="/data" Default="/mnt/user/appdata/portcullis" Mode="rw" Description="Settings, certificates, logs and backups." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/portcullis</Config>
+  <Config Name="Time zone" Target="TZ" Default="" Description="Optional, for the times in the container log. For example Australia/Sydney." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="Extra admin networks" Target="ADMIN_ALLOW" Default="" Description="The admin page only answers your home network. Add other ranges here, separated by commas. For Tailscale use 100.64.0.0/10." Type="Variable" Display="advanced" Required="false" Mask="false"/>
+  <Config Name="PUID" Target="PUID" Default="99" Description="User that owns the data folder." Type="Variable" Display="advanced" Required="false" Mask="false">99</Config>
+  <Config Name="PGID" Target="PGID" Default="100" Description="Group that owns the data folder." Type="Variable" Display="advanced" Required="false" Mask="false">100</Config>
+</Container>
