@@ -6,10 +6,12 @@
   <Network>bridge</Network>
   <Shell>sh</Shell>
   <Privileged>false</Privileged>
+  <Support>https://github.com/blujay8teen/portcullis/issues</Support>
   <Project>https://github.com/blujay8teen/portcullis</Project>
   <Overview>Reverse proxy and port forward manager with security built in: geofilter, automatic HTTPS, automatic bans, blocklists, attack filter, access lists and alerts. After starting it, open the log to find your setup code. On your router, forward port 80 to the HTTP port below and port 443 to the HTTPS port.</Overview>
   <Category>Network:Proxy Security: Network:Web</Category>
   <WebUI>https://[IP]:[PORT:8181]/</WebUI>
+  <TemplateURL>https://raw.githubusercontent.com/blujay8teen/portcullis/main/unraid/portcullis.xml</TemplateURL>
   <Icon>https://raw.githubusercontent.com/blujay8teen/portcullis/main/unraid/icon.png</Icon>
   <ExtraParams>--read-only --cap-drop=ALL --cap-add=CHOWN --cap-add=DAC_OVERRIDE --cap-add=SETUID --cap-add=SETGID --security-opt=no-new-privileges:true --stop-timeout=15</ExtraParams>
   <Config Name="Admin page" Target="8181" Default="2181" Mode="tcp" Description="The page where you manage everything. Never forward this port on your router." Type="Port" Display="always" Required="true" Mask="false">2181</Config>

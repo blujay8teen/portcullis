@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<CommunityApplications>
+  <Profile>Home of Portcullis, a reverse proxy and port forward manager for Unraid with the security built in: geofilter, automatic HTTPS, automatic bans, blocklists, attack filter, access lists and alerts. For help, or to report a problem, open an issue at https://github.com/blujay8teen/portcullis/issues</Profile>
+  <Icon>https://raw.githubusercontent.com/blujay8teen/portcullis/main/unraid/icon.png</Icon>
+  <WebPage>https://github.com/blujay8teen/portcullis</WebPage>
+</CommunityApplications>

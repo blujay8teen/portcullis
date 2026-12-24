@@ -19,27 +19,20 @@ It sits between your router and your apps. Every website visit and every raw por
 
 You need a domain name that points to your home's public address.
 
-### 1. Let Unraid download the image
-
-GitHub builds the image each time `main` changes and stores it as `ghcr.io/blujay8teen/portcullis`. Because this repository is private, the image is too. Choose one:
-
-- **Make only the image public.** On GitHub, open the package, then Package settings, Change visibility. The code stays private. The image contains no secrets.
-- **Sign Unraid in.** Create a GitHub token (classic) with only the `read:packages` permission. In the Unraid terminal, run `docker login ghcr.io -u blujay8teen` and paste the token as the password. Unraid keeps this in memory, so add it to your `go` file or repeat it after a restart.
-
-### 2. Add the container
+### 1. Add the container
 
 1. Copy [`unraid/portcullis.xml`](unraid/portcullis.xml) to `/boot/config/plugins/dockerMan/templates-user/my-Portcullis.xml` on your server.
 2. In Unraid, open **Docker**, **Add Container**, and choose **Portcullis** from the template list.
 3. If you reach your apps by container name, set **Network Type** to your custom Docker network. Otherwise leave it on **bridge** and use your server's IP address.
 4. Select **Apply**.
 
-### 3. Create your account
+### 2. Create your account
 
 1. Click the Portcullis icon, then **Logs**, and copy the setup code.
 2. Click the icon again, then **WebUI**. Your browser warns about the certificate, because it is one the container made for itself. Continue anyway.
 3. Enter the code and choose a password. Then turn on two-factor sign-in under **Settings, Account**.
 
-### 4. Forward the ports on your router
+### 3. Forward the ports on your router
 
 | From the internet | To your Unraid server |
 | --- | --- |
@@ -48,7 +41,7 @@ GitHub builds the image each time `main` changes and stores it as `ghcr.io/bluja
 
 Never forward the admin port (2181). It refuses visitors from outside your network, but there is no reason to expose it.
 
-### 5. Add a site and check it
+### 4. Add a site and check it
 
 1. On **Certificates**, turn on **Test mode** while you get the ports working.
 2. Under **Proxy hosts**, add your app and use **Test connection**.
@@ -155,4 +148,8 @@ The last line runs the real container the way Unraid does and connects to it fro
 | `internal/waf`, `geo`, `blocklist`, `certs` | One protection each |
 | `internal/api`, `web` | The admin page and its API |
 
-Location data by [DB-IP](https://db-ip.com), used under CC BY 4.0. Attack rules by the [OWASP CRS project](https://coreruleset.org).
+Location data by [DB-IP](https://db-ip.com), used under CC BY 4.0. Country names and regions from [world-countries](https://github.com/mledoze/countries), used under the [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1.0/). Attack rules by the [OWASP CRS project](https://coreruleset.org).
+
+## License
+
+Portcullis is released under the [MIT License](LICENSE). The data and rules credited above keep their own licenses.
