@@ -6,7 +6,7 @@ It sits between your router and your apps. Every website visit and every raw por
 
 - **Geofilter.** Allow only the countries you choose, or block the ones you don't, for everything or for one site or port.
 - **HTTPS.** Free certificates from Let's Encrypt, renewed for you. Wildcard names work through six DNS providers.
-- **Automatic bans.** Shuts out addresses that guess passwords or look for weaknesses. Works with Jellyfin's own sign-in page.
+- **Automatic bans.** Shuts out addresses that look for weaknesses and, if you turn it on for a site, ones that guess passwords.
 - **Blocklists.** Public lists of known attackers, refreshed twice a day.
 - **Attack filter.** The OWASP Core Rule Set, starting in log-only mode.
 - **Limits.** Requests and connections per visitor, so one address can't use everything up.
@@ -39,7 +39,7 @@ You need a domain name that points to your home's public address.
 | TCP 80 | 2080 |
 | TCP 443 | 2443 |
 
-Never forward the admin port (2181). It refuses visitors from outside your network, but there is no reason to expose it.
+Never forward the admin port (2181). It refuses visitors from outside your network, but there is no reason to expose it. It also refuses a connection that arrives with Docker's own address, because that can hide anyone. If you see that message at home, open the page by the server's IPv4 address rather than its name.
 
 ### 4. Add a site and check it
 
@@ -54,7 +54,9 @@ Now set the geofilter. Something that already forwards ports 80 and 443, such as
 
 ## Jellyfin
 
-Choose **Jellyfin** as the app when you add the host. This fills in the port, watches its sign-in page for guessed passwords and adds the one attack filter exception it needs.
+Choose **Jellyfin** as the app when you add the host. This fills in the port and adds the one attack filter exception it needs.
+
+Jellyfin has its own limit on failed sign-ins, set for each user, so Portcullis doesn't count them unless you ask it to. The two do different things: Jellyfin locks the account being guessed, and Portcullis bans the address doing the guessing. To use both, turn on **Ban after failed sign-ins** under **Protection** on the host.
 
 Then, in Jellyfin, open **Dashboard, Networking** and add the Portcullis container's address under **Known proxies**. Without this, Jellyfin sees every visitor as a home device.
 
@@ -77,17 +79,21 @@ A geofilter is only as good as the address it is given. Two things can hide a vi
 - **Docker**, mostly when a visitor arrives over IPv6 and the container only has IPv4. Remove the AAAA record for your domain, or turn on IPv6 for the Docker network.
 - **A router** that puts its own address on forwarded traffic. Look for a setting such as "masquerade", "source NAT" or "hide NAT" on the port forward. Until it is fixed, add the router's address under **Settings, Other addresses that hide visitors**. Otherwise strangers look like home devices and skip every filter.
 
-Portcullis treats Docker's own address as a stranger, and the Overview warns you if either problem seems to be happening.
+Portcullis treats Docker's own address as a stranger, and the Overview warns you if either problem seems to be happening. A hidden address is also left out of an access list's ranges, so allowing `192.168.1.0/24` doesn't let in everyone your router stands in for.
+
+The same goes for a proxy you list under **Trusted proxies**: if it doesn't say who the visitor is, they count as a stranger.
 
 ## What is checked, in order
 
 1. **Bans and blocklists**, as soon as a connection opens.
 2. **The site name.** Unknown names get no answer and no certificate, so scanners learn nothing.
 3. **Access list, then geofilter**, before the certificate is shown.
-4. **Request limit**, known attack paths and private paths.
-5. **Attack filter**, on the address, headers and first 128 KB of the body.
-6. The request goes to the app, with forged address headers removed.
-7. **Failed sign-ins** are counted from the app's answer.
+4. **Request limit**, known attack paths and private paths. The path is checked in every way an app might read it, and one written to confuse is refused.
+5. **Attack filter**, on the address, headers and first 128 KB of the body. Forms that are larger, or that can't be read, count as attacks.
+6. The request goes to the app, without any header that claims an address or a signed-in user, such as `X-Real-IP` or `Remote-User`.
+7. **Failed sign-ins** are counted from the app's answer, on sites where you turned that on.
+
+A new ban or a change to the rules also ends connections that are already open, within a second or two.
 
 Devices on your home network skip bans, blocklists, the geofilter and request limits. Access lists apply to everyone. Let's Encrypt's checks are let past the geofilter, but only while a certificate is being requested.
 
@@ -95,8 +101,11 @@ Devices on your home network skip bans, blocklists, the geofilter and request li
 
 - It can't stop an attack large enough to fill your internet connection.
 - Country data is about right, not exact, and anyone can use a VPN in a country you allow. Treat the geofilter as a way to cut noise, not as a lock.
-- Failed sign-ins are only seen in apps that answer them with 401 or 403. Jellyfin does. Apps such as Nextcloud and Home Assistant don't, but have protection of their own.
-- The attack filter looks at requests only, and can be wrong. Keep it in log-only mode until the log looks clean.
+- Failed sign-ins can only be counted in apps that answer them with 401 or 403. Jellyfin does. Apps such as Nextcloud and Home Assistant don't, but have protection of their own.
+- The attack filter looks at requests only, and can be wrong. Keep it in log-only mode until the log looks clean. If a site needs forms over 128 KB, such as a large import, tell it to ignore rule 200900.
+- The attack filter sees only the first 128 KB of an uploaded file, and nothing sent over a WebSocket.
+- Private paths cover the address you enter. If an app offers the same page at a second address, such as `/index.php/admin`, add that too, or put an access list on the whole site.
+- A malicious web page can make a visitor's browser ask your site for an attack path. Bans that rest only on requests like that last 5 minutes.
 - HTTP/3 isn't supported. Browsers use HTTP/2 instead.
 
 ## Looking after it
@@ -120,7 +129,7 @@ Set these on the container. Everything else is on the admin page.
 | Variable | Default | What it does |
 | --- | --- | --- |
 | `PUID`, `PGID` | `99`, `100` | The user that owns the data folder and runs the program |
-| `ADMIN_ALLOW` | | Extra networks that may open the admin page, such as `100.64.0.0/10` for Tailscale |
+| `ADMIN_ALLOW` | | Extra networks that may open the admin page, such as `100.64.0.0/10` for Tailscale. Also the place for Docker's own address, if you can only reach the page that way |
 | `ADMIN_TLS` | `on` | `off` serves the admin page over plain http |
 | `HTTP_PORT`, `HTTPS_PORT`, `ADMIN_PORT` | `8080`, `8443`, `8181` | Ports inside the container; useful with host networking |
 | `LOG_LEVEL` | `info` | `debug` for more detail in the container log |

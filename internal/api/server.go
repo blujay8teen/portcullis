@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -52,6 +53,7 @@ type Server struct {
 	fakeHash string
 	setupMu  sync.Mutex
 	writeMu  sync.Mutex // configuration changes happen one at a time
+	hidden   sync.Once  // warns once about connections that hide their address
 }
 
 // New builds the handler for the administration port.
@@ -76,10 +78,12 @@ func New(app *core.App, opt Options, log *slog.Logger) http.Handler {
 	return s.gate(cross.Handler(mux))
 }
 
-// permitted reports whether an address may use the interface.
+// permitted reports whether an address may use the interface. One that hides
+// the real visitor, such as Docker's own, is refused: over IPv6 it can be
+// standing in for anyone on the internet.
 func (s *Server) permitted(a netip.Addr) bool {
 	a = a.Unmap().WithZone("")
-	if s.app.Class.Classify(a) != netid.Public {
+	if s.app.Guard.Identify(a).Kind == netid.LAN {
 		return true
 	}
 	for _, p := range s.opt.Allow {
@@ -108,7 +112,16 @@ func (s *Server) gate(next http.Handler) http.Handler {
 			}
 		}
 		if !ok {
-			http.Error(w, "This page is only available from the home network.", http.StatusForbidden)
+			msg := "This page is only available from the home network."
+			if a := remote(r); s.app.Guard.Identify(a).Kind == netid.Gateway {
+				msg += fmt.Sprintf("\n\nYour connection arrived as %s, which is Docker or your router rather than your own device, so Portcullis can't tell whether you are at home."+
+					"\nOpen this page using the server's IPv4 address, such as https://192.168.1.10:2181, instead of its name."+
+					"\nIf that doesn't help, add %s to \"Extra admin networks\" (ADMIN_ALLOW) in the container's settings. Only do so if your router doesn't let the internet reach this port.", a, a)
+				s.hidden.Do(func() {
+					s.log.Warn("admin page refused a connection whose real address is hidden; open it by the server's IPv4 address, or add this one to ADMIN_ALLOW", "address", a)
+				})
+			}
+			http.Error(w, msg, http.StatusForbidden)
 			return
 		}
 		h := w.Header()

@@ -72,6 +72,7 @@ type App struct {
 	ctx    context.Context
 	reload sync.Mutex
 	kick   chan struct{}
+	review chan struct{}
 }
 
 // New builds the program and applies the saved configuration.
@@ -83,7 +84,7 @@ func New(ctx context.Context, o Options) (*App, error) {
 	if err != nil {
 		return nil, err
 	}
-	a := &App{Opt: o, Store: st, Class: o.Classifier, log: o.Log, ctx: ctx, Started: time.Now(), kick: make(chan struct{}, 1)}
+	a := &App{Opt: o, Store: st, Class: o.Classifier, log: o.Log, ctx: ctx, Started: time.Now(), kick: make(chan struct{}, 1), review: make(chan struct{}, 1)}
 	client := &http.Client{Timeout: 5 * time.Minute, Transport: &http.Transport{
 		Proxy:               http.ProxyFromEnvironment,
 		DialContext:         (&net.Dialer{Timeout: 15 * time.Second}).DialContext,
@@ -118,6 +119,8 @@ func New(ctx context.Context, o Options) (*App, error) {
 	a.Engine = engine.New(a.Guard, a.Certs, a.Book, a.Dialer, o.Log)
 	a.Streams = stream.New(a.Guard, a.Book, a.Dialer, o.Log)
 	a.Health = health.New(a.Dialer.DialContext, a.healthChanged)
+	a.Guard.OnChange = a.Recheck
+	go a.reviews(ctx)
 	a.Guard.OnBan = func(b store.Ban, v guard.Visitor) {
 		until := "until you lift it"
 		if b.ExpiresAt != nil {
@@ -211,7 +214,37 @@ func (a *App) Reload() error {
 	a.Health.Configure(targets)
 	a.Book.KeepAll(s.LogRequests)
 	a.Kick()
+	a.Recheck()
 	return nil
+}
+
+// Recheck asks for connections that are already open to be checked against the
+// current rules and bans.
+func (a *App) Recheck() {
+	select {
+	case a.review <- struct{}{}:
+	default:
+	}
+}
+
+// reviews does what Recheck asks for. It waits a moment first, so that many
+// bans cost one review, and so that the request that led to a ban still gets
+// its answer.
+func (a *App) reviews(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-a.review:
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Second):
+		}
+		a.Engine.Recheck()
+		a.Streams.Recheck()
+	}
 }
 
 // Kick asks for any downloads that are due to start now.
@@ -248,6 +281,7 @@ func (a *App) Run(ctx context.Context) {
 				return
 			case <-minute.C:
 				a.Guard.Sweep()
+				a.Recheck() // blocklists and location data may have been updated
 			case <-hour.C:
 				a.hourly()
 			}

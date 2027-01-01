@@ -104,6 +104,7 @@ type Ban struct {
 	Country   string       `json:"country"`
 	CreatedAt time.Time    `json:"created_at"`
 	ExpiresAt *time.Time   `json:"expires_at"`
+	Brief     bool         `json:"-"` // leave it out of the history when storing it
 }
 
 // PutBan stores a ban, replacing any for the same address. Automatic bans are
@@ -120,7 +121,7 @@ func (s *Store) PutBan(b Ban) (Ban, error) {
 	if err != nil {
 		return b, err
 	}
-	if b.Source == "auto" {
+	if b.Source == "auto" && !b.Brief {
 		_, err = s.db.Exec("INSERT INTO ban_history(prefix, at) VALUES(?, ?)", b.Prefix.String(), b.CreatedAt.Unix())
 	}
 	return b, err

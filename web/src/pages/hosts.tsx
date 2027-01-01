@@ -81,7 +81,7 @@ const blank: Host = {
   paths: [], request_headers: [], response_headers: [], max_body_mb: 0,
   security: {
     geo_mode: 'inherit', geo: { mode: 'allow', countries: [], block_unknown: true, blocked_asns: [] }, access_list_id: 0, waf: 'inherit', waf_exclusions: appOf('jellyfin').ignore!,
-    rate_mode: 'inherit', rate: { per_second: 50, burst: 300 }, security_headers: true, block_exploits: true, login_guard: true, login_paths: appOf('jellyfin').login!,
+    rate_mode: 'inherit', rate: { per_second: 50, burst: 300 }, security_headers: true, block_exploits: true, login_guard: false, login_paths: appOf('jellyfin').login!,
   },
   monitor: true,
 }
@@ -107,7 +107,7 @@ export function HostEditor({ id }: { id: number }) {
   const up = (p: Partial<Upstream>) => set((d) => ({ ...d, upstream: { ...d.upstream, ...p } }))
   const pickApp = (v: string) => {
     const a = appOf(v)
-    set((d) => ({ ...d, app: v, upstream: { ...d.upstream, port: a.port, scheme: a.scheme ?? 'http', verify_tls: a.scheme !== 'https' }, security: { ...d.security, login_paths: a.login ?? [], login_guard: !!a.login, waf_exclusions: a.ignore ?? [] } }))
+    set((d) => ({ ...d, app: v, upstream: { ...d.upstream, port: a.port, scheme: a.scheme ?? 'http', verify_tls: a.scheme !== 'https' }, security: { ...d.security, login_paths: a.login ?? [], login_guard: false, waf_exclusions: a.ignore ?? [] } }))
   }
   const save = async () => {
     const out = await api<Host>(id ? 'PUT' : 'POST', id ? `/hosts/${id}` : '/hosts', draft)
@@ -191,7 +191,7 @@ export function HostEditor({ id }: { id: number }) {
         </Section>
 
         <Section title="Protection" help="Checked on every request.">
-          <Toggle label="Ban after failed sign-ins" checked={draft.security.login_guard} onChange={(login_guard) => sec({ login_guard })} help="Counts sign-ins the app refuses with 401 or 403, then bans the address." />
+          <Toggle label="Ban after failed sign-ins" checked={draft.security.login_guard} onChange={(login_guard) => sec({ login_guard })} help="Counts sign-ins the app refuses with 401 or 403, then bans the address. Leave this off if you rely on the app's own limit, as Jellyfin has." />
           {draft.security.login_guard && <Tags label="Sign-in addresses" name="security.login_paths" value={draft.security.login_paths} onChange={(login_paths) => sec({ login_paths })} placeholder="/login" help="The path the app's sign-in form is sent to. Leave empty to watch every form." />}
           <Select label="Attack filter" value={draft.security.waf} onChange={(waf) => sec({ waf })} options={[
             { value: 'inherit', label: `Same as main setting${settings.data ? ` (${wafNames[settings.data.waf_mode].toLowerCase()})` : ''}` }, { value: 'off', label: 'Off' }, { value: 'detect', label: 'Log only' }, { value: 'block', label: 'Block' },

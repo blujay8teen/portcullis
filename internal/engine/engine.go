@@ -14,6 +14,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -36,16 +37,21 @@ type Config struct {
 
 // Engine serves websites.
 type Engine struct {
-	guard  *guard.Guard
-	certs  *certs.Manager
-	book   *logbook.Logbook
-	log    *slog.Logger
-	wafs   *waf.Cache
-	conns  *guard.Counter
-	tls    *tls.Config
-	snap   atomic.Pointer[snapshot]
-	strict *http.Transport // checks the app's certificate
-	loose  *http.Transport // accepts any certificate
+	guard *guard.Guard
+	certs *certs.Manager
+	book  *logbook.Logbook
+	log   *slog.Logger
+	wafs  *waf.Cache
+	conns *guard.Counter
+	// inspecting counts uploads the attack filter is working on.
+	inspecting *guard.Counter
+	tls        *tls.Config
+	snap       atomic.Pointer[snapshot]
+	strict     *http.Transport // checks the app's certificate
+	loose      *http.Transport // accepts any certificate
+
+	liveMu sync.Mutex
+	live   map[*request]context.CancelFunc // requests an app is answering now
 }
 
 type route struct {
@@ -84,7 +90,7 @@ func (s *snapshot) find(host string) *site {
 
 // New creates an engine that serves nothing until Apply is called.
 func New(g *guard.Guard, cm *certs.Manager, book *logbook.Logbook, d *dial.Dialer, log *slog.Logger) *Engine {
-	e := &Engine{guard: g, certs: cm, book: book, log: log, wafs: waf.NewCache(), conns: guard.NewCounter()}
+	e := &Engine{guard: g, certs: cm, book: book, log: log, wafs: waf.NewCache(), conns: guard.NewCounter(), inspecting: guard.NewCounter(), live: map[*request]context.CancelFunc{}}
 	e.strict = &http.Transport{
 		DialContext:           d.DialContext,
 		ForceAttemptHTTP2:     true,
@@ -138,8 +144,9 @@ func PolicyFor(mode string, own model.GeoPolicy, listID int64, s model.Settings,
 	return p
 }
 
-// Apply switches to a new configuration in one step. Connections already open
-// carry on; if anything is wrong the old configuration stays in use.
+// Apply switches to a new configuration in one step. If anything is wrong the
+// old configuration stays in use. Call Recheck afterwards to end requests the
+// new one doesn't allow.
 func (e *Engine) Apply(c Config) error {
 	next := &snapshot{settings: c.Settings, exact: map[string]*site{}, wild: map[string]*site{}}
 	used := map[*waf.Filter]bool{}
@@ -151,7 +158,13 @@ func (e *Engine) Apply(c Config) error {
 			host: h, target: fmt.Sprintf("host:%d", h.ID),
 			policy: PolicyFor(h.Security.GeoMode, h.Security.Geo, h.Security.AccessListID, c.Settings, c.AccessLists),
 		}
-		if o, on := waf.ModeOptions(h.Security.WAF, c.Settings, h.Security.WAFExclusions); on {
+		ignore := h.Security.WAFExclusions
+		if h.App == "nextcloud" {
+			// It saves files by sending them whole, and a large text file looks
+			// the same as a form that is too large to inspect.
+			ignore = append(slices.Clone(ignore), waf.RuleTooLarge)
+		}
+		if o, on := waf.ModeOptions(h.Security.WAF, c.Settings, ignore); on {
 			f, err := e.wafs.Get(o)
 			if err != nil {
 				return err
@@ -176,7 +189,12 @@ func (e *Engine) Apply(c Config) error {
 		}
 		slices.SortStableFunc(s.routes, func(a, b route) int { return len(b.path) - len(a.path) })
 		for _, p := range h.Security.LoginPaths {
-			s.login = append(s.login, strings.ToLower(p))
+			p = strings.ToLower(p)
+			s.login = append(s.login, p)
+			if h.App == "jellyfin" || h.App == "emby" {
+				// Both answer at these older addresses as well.
+				s.login = append(s.login, "/emby"+p, "/mediabrowser"+p)
+			}
 		}
 		if h.TLS.Mode == "custom" {
 			for _, crt := range c.Certs {
@@ -205,6 +223,46 @@ func (e *Engine) Apply(c Config) error {
 
 // Connections is the number of open website connections.
 func (e *Engine) Connections() int { return e.conns.Total() }
+
+// track notes that an app is answering a request, so that it can be ended
+// early. Call the result when it is finished.
+func (e *Engine) track(q *request, cancel context.CancelFunc) func() {
+	e.liveMu.Lock()
+	e.live[q] = cancel
+	e.liveMu.Unlock()
+	return func() {
+		e.liveMu.Lock()
+		delete(e.live, q)
+		e.liveMu.Unlock()
+	}
+}
+
+// Recheck ends requests whose visitor may no longer connect, or whose site has
+// gone. It matters for downloads and WebSockets, which can stay open for hours.
+func (e *Engine) Recheck() {
+	snap := e.snap.Load()
+	type item struct {
+		q      *request
+		cancel context.CancelFunc
+	}
+	e.liveMu.Lock()
+	all := make([]item, 0, len(e.live))
+	for q, cancel := range e.live {
+		all = append(all, item{q, cancel})
+	}
+	e.liveMu.Unlock()
+	for _, x := range all {
+		host, _, _ := splitHost(x.q.host)
+		s := snap.find(host)
+		if s == nil {
+			x.cancel()
+			continue
+		}
+		if reason, _ := e.guard.Check(e.guard.Again(x.q.visitor), s.policy); reason != "" {
+			x.cancel()
+		}
+	}
+}
 
 // ---- listening ----
 
@@ -254,20 +312,23 @@ func (l *listener) Accept() (net.Conn, error) {
 			return nil, err
 		}
 		ip := addrOf(c.RemoteAddr())
-		if l.e.guard.IsTrustedProxy(ip) {
-			return c, nil
-		}
+		trusted := l.e.guard.IsTrustedProxy(ip)
 		v := l.e.guard.Identify(ip)
-		if reason, detail := l.e.guard.CheckAddress(v); reason != "" {
+		if reason, detail := l.e.guard.CheckAddress(v); reason != "" && !trusted {
 			l.e.refuse(l.kind, "", "", v, reason, detail)
 			c.Close()
 			continue
 		}
-		limit := l.e.snap.Load().settings.MaxConnsPerIP
-		if v.Exempt() {
+		// The home network is never turned away, so that an attack from outside
+		// can't shut out the people inside.
+		set := l.e.snap.Load().settings
+		limit, total := set.MaxConnsPerIP, set.MaxConns
+		if trusted {
 			limit = 0
+		} else if v.Exempt() {
+			limit, total = 0, 0
 		}
-		if !l.e.conns.Acquire(ip, limit, 0) {
+		if !l.e.conns.Acquire(ip, limit, total) {
 			l.e.refuse(l.kind, "", "", v, guard.ReasonConnections, "")
 			c.Close()
 			continue
@@ -296,6 +357,7 @@ func (e *Engine) server(secure bool) *http.Server {
 		ReadHeaderTimeout: 10 * time.Second, // stops slow-header attacks
 		IdleTimeout:       2 * time.Minute,
 		MaxHeaderBytes:    64 << 10,
+		HTTP2:             &http.HTTP2Config{MaxConcurrentStreams: 100},
 		ErrorLog:          slog.NewLogLogger(slog.NewTextHandler(quietLog{e.log}, nil), slog.LevelDebug),
 	}
 }
@@ -326,13 +388,19 @@ func (e *Engine) Serve(ctx context.Context, plain, secure net.Listener) error {
 	return nil
 }
 
+// isACMECheck reports whether a connection claims to be a certificate
+// authority's check.
+func isACMECheck(h *tls.ClientHelloInfo) bool {
+	return len(h.SupportedProtos) == 1 && h.SupportedProtos[0] == "acme-tls/1"
+}
+
 var errRefused = errors.New("connection refused")
 
 // hello runs as soon as a visitor names the site they want, before any
 // certificate is shown. Refusing here means a scanner that guesses at
 // addresses never learns which sites exist.
 func (e *Engine) hello(h *tls.ClientHelloInfo) (*tls.Config, error) {
-	if len(h.SupportedProtos) == 1 && h.SupportedProtos[0] == "acme-tls/1" {
+	if isACMECheck(h) {
 		return e.tls, nil // a certificate authority's check; only real ones get an answer
 	}
 	snap := e.snap.Load()
@@ -342,7 +410,11 @@ func (e *Engine) hello(h *tls.ClientHelloInfo) (*tls.Config, error) {
 	s := snap.find(name)
 	if s == nil || s.host.TLS.Mode == "off" {
 		v := e.guard.Identify(ip)
-		if !trusted {
+		if trusted {
+			// Not held against the proxy.
+		} else if name != "" {
+			e.guard.RecordPlanted(v, guard.StrikeProbe) // a web page can make a browser ask for any name
+		} else {
 			e.guard.Record(v, guard.StrikeProbe)
 		}
 		e.refuse("tls", "", name, v, guard.ReasonUnknownHost, "")
@@ -362,7 +434,8 @@ func (e *Engine) hello(h *tls.ClientHelloInfo) (*tls.Config, error) {
 
 func (e *Engine) certificate(h *tls.ClientHelloInfo) (*tls.Certificate, error) {
 	name := strings.ToLower(strings.TrimSuffix(h.ServerName, "."))
-	if s := e.snap.Load().find(name); s != nil && s.host.TLS.Mode == "custom" {
+	// These checks skip the geofilter, so they never see an ordinary certificate.
+	if s := e.snap.Load().find(name); s != nil && s.host.TLS.Mode == "custom" && !isACMECheck(h) {
 		if s.cert == nil {
 			return nil, errors.New("the certificate for this site is missing")
 		}

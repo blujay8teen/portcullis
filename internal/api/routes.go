@@ -417,7 +417,7 @@ func describeChange(a, b model.Settings) string {
 	add(geoDiff, "geofilter")
 	add(a.GeoSource != b.GeoSource || a.MaxMindAccount != b.MaxMindAccount || a.MaxMindLicense != b.MaxMindLicense, "location data source")
 	add(a.WAFMode != b.WAFMode || a.WAFParanoia != b.WAFParanoia || a.WAFThreshold != b.WAFThreshold, "attack filter")
-	add(a.RateEnabled != b.RateEnabled || a.Rate != b.Rate || a.MaxConnsPerIP != b.MaxConnsPerIP, "rate limits")
+	add(a.RateEnabled != b.RateEnabled || a.Rate != b.Rate || a.MaxConnsPerIP != b.MaxConnsPerIP || a.MaxConns != b.MaxConns, "rate limits")
 	add(a.Ban != b.Ban, "automatic bans")
 	add(!slices.Equal(a.NeverBlock, b.NeverBlock), "never-block list")
 	add(!slices.Equal(a.TrustedProxies, b.TrustedProxies), "trusted proxies")

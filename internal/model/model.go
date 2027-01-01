@@ -234,6 +234,7 @@ type Settings struct {
 	RateEnabled   bool      `json:"rate_enabled"`
 	Rate          RateLimit `json:"rate"`
 	MaxConnsPerIP int       `json:"max_conns_per_ip"`
+	MaxConns      int       `json:"max_conns"` // open website connections from the internet, in total
 
 	Ban BanSettings `json:"ban"`
 
@@ -270,6 +271,7 @@ func DefaultSettings() Settings {
 		RateEnabled:      true,
 		Rate:             RateLimit{PerSecond: 50, Burst: 300},
 		MaxConnsPerIP:    200,
+		MaxConns:         5000,
 		Ban: BanSettings{
 			Enabled: true, WindowMinutes: 10, BanMinutes: 60, Escalate: true,
 			LoginFailures: 8, Probes: 10, WAFHits: 10, RateHits: 200,
@@ -616,8 +618,8 @@ func (s *HostSecurity) validate() error {
 		s.WAFExclusions = []int{}
 	}
 	for _, id := range s.WAFExclusions {
-		if id < 900000 || id > 999999 {
-			return bad("security.waf_exclusions", "%d is not a rule number; they run from 900000 to 999999", id)
+		if (id < 900000 || id > 999999) && (id < 200000 || id > 200999) {
+			return bad("security.waf_exclusions", "%d is not a rule number; they run from 900000 to 999999, or 200000 to 200999", id)
 		}
 	}
 	slices.Sort(s.WAFExclusions)
@@ -975,6 +977,9 @@ func (s *Settings) Validate() error {
 	}
 	if s.MaxConnsPerIP < 10 || s.MaxConnsPerIP > 65535 {
 		return bad("max_conns_per_ip", "Enter a number from 10 to 65535")
+	}
+	if s.MaxConns < 100 || s.MaxConns > 1000000 {
+		return bad("max_conns", "Enter a number from 100 to 1000000")
 	}
 	b := s.Ban
 	for _, f := range []struct {

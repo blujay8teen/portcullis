@@ -56,6 +56,9 @@ type forward struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	close  []io.Closer
+
+	liveMu sync.Mutex
+	live   map[io.Closer]guard.Visitor // open connections, by what ends them
 }
 
 // New creates a manager with nothing running.
@@ -69,7 +72,7 @@ func socket(s model.Stream) string {
 }
 
 // Apply starts, stops and updates forwards to match the rules. Changing only
-// the protection leaves open connections alone.
+// the protection leaves open connections alone until Recheck.
 func (m *Manager) Apply(rules []Rule) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -132,8 +135,37 @@ func (m *Manager) Statuses() map[int64]Status {
 // Close stops every forward.
 func (m *Manager) Close() { m.Apply(nil) }
 
+// Recheck ends connections whose visitor may no longer connect, because of a
+// new ban or a change to the rules.
+func (m *Manager) Recheck() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, f := range m.running {
+		policy := f.rule.Load().Policy
+		f.liveMu.Lock()
+		for c, v := range f.live {
+			if reason, _ := m.guard.Check(m.guard.Again(v), policy); reason != "" {
+				c.Close()
+			}
+		}
+		f.liveMu.Unlock()
+	}
+}
+
+// track notes an open connection. Call the result when it ends.
+func (f *forward) track(c io.Closer, v guard.Visitor) func() {
+	f.liveMu.Lock()
+	defer f.liveMu.Unlock()
+	f.live[c] = v
+	return func() {
+		f.liveMu.Lock()
+		defer f.liveMu.Unlock()
+		delete(f.live, c)
+	}
+}
+
 func (m *Manager) start(r Rule) (*forward, error) {
-	f := &forward{m: m, conns: guard.NewCounter()}
+	f := &forward{m: m, conns: guard.NewCounter(), live: map[io.Closer]guard.Visitor{}}
 	f.rule.Store(&r)
 	f.ctx, f.cancel = context.WithCancel(context.Background())
 	addr := fmt.Sprintf(":%d", r.Stream.ListenPort)
@@ -241,6 +273,7 @@ func (f *forward) handleTCP(in *net.TCPConn) {
 	out := conn.(*net.TCPConn)
 	stop := context.AfterFunc(f.ctx, func() { in.Close(); out.Close() })
 	defer stop()
+	defer f.track(in, v)()
 
 	if s.ProxyProtocol {
 		if _, err := out.Write(proxyHeader(src, in.LocalAddr().(*net.TCPAddr).AddrPort())); err != nil {
@@ -366,7 +399,9 @@ func (f *forward) serveUDP(in *net.UDPConn) {
 			mu.Lock()
 			sessions[src] = s
 			mu.Unlock()
+			untrack := f.track(out, v)
 			go func() {
+				defer untrack()
 				f.replies(in, src, s, time.Duration(st.IdleSeconds)*time.Second)
 				mu.Lock()
 				delete(sessions, src)
