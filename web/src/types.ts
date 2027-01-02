@@ -28,7 +28,7 @@ export type Channel = { id: number; enabled: boolean; name: string; type: string
 export type Settings = {
   acme_email: string; acme_staging: boolean; geo: GeoPolicy; geo_source: 'dbip' | 'maxmind'; maxmind_account: string; maxmind_license: string
   block_response: 'drop' | 'page'; gateway_treatment: 'visitor' | 'lan'; hiding_addresses: string[]; waf_mode: 'off' | 'detect' | 'block'; waf_paranoia: number; waf_threshold: number
-  rate_enabled: boolean; rate: Rate; max_conns_per_ip: number
+  rate_enabled: boolean; rate: Rate; max_conns_per_ip: number; max_conns: number
   ban: { enabled: boolean; window_minutes: number; ban_minutes: number; escalate: boolean; login_failures: number; probes: number; waf_hits: number; rate_hits: number }
   never_block: string[]; trusted_proxies: string[]; log_days: number; log_requests: boolean
 }

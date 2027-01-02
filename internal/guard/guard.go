@@ -64,6 +64,7 @@ type Visitor struct {
 	Kind  netid.Kind
 	Never bool // on the never-block list
 	geo.Info
+	unnamed bool // came through a proxy that didn't say who they are
 }
 
 // Exempt reports whether bans, blocklists, geofilters and rate limits are
@@ -98,11 +99,17 @@ func contains(ps []netip.Prefix, a netip.Addr) bool {
 }
 
 // Permits applies the list: deny wins, and any allow entry excludes the rest.
-func (a *Access) Permits(ip netip.Addr) bool {
-	if contains(a.deny, ip) {
+// An address that hides the real visitor is covered only by an entry for
+// exactly that address. Otherwise allowing the home network's range would also
+// allow every stranger the router or a proxy there stands in for.
+func (a *Access) Permits(v Visitor) bool {
+	if contains(a.deny, v.Addr) {
 		return false
 	}
-	return len(a.allow) == 0 || contains(a.allow, ip)
+	if v.Kind == netid.Gateway && len(a.allow) > 0 {
+		return slices.Contains(a.allow, netip.PrefixFrom(v.Addr, v.Addr.BitLen()))
+	}
+	return len(a.allow) == 0 || contains(a.allow, v.Addr)
 }
 
 // Policy is the set of rules for one website or port.
@@ -140,15 +147,23 @@ type Guard struct {
 	ranges map[netip.Prefix]time.Time
 
 	strikeMu sync.Mutex
-	strikes  map[strikeKey][]time.Time
+	strikes  map[strikeKey][]strike
 
 	rateMu  sync.Mutex
 	buckets map[bucketKey]*bucket
 
 	// OnBan is called after an automatic ban has been stored.
 	OnBan func(store.Ban, Visitor)
-	now   func() time.Time
-	wg    sync.WaitGroup
+	// OnChange is called when an address that may be connected has been
+	// banned. It must not block.
+	OnChange func()
+	now      func() time.Time
+	wg       sync.WaitGroup
+}
+
+type strike struct {
+	at      time.Time
+	planted bool // may have been caused by another website; see RecordPlanted
 }
 
 type bucketKey struct {
@@ -166,7 +181,7 @@ func New(class *netid.Classifier, g Locator, lists *blocklist.Manager, st *store
 	gd := &Guard{
 		class: class, geo: g, lists: lists, store: st, log: log, now: time.Now,
 		exact: map[netip.Prefix]time.Time{}, ranges: map[netip.Prefix]time.Time{},
-		strikes: map[strikeKey][]time.Time{}, buckets: map[bucketKey]*bucket{},
+		strikes: map[strikeKey][]strike{}, buckets: map[bucketKey]*bucket{},
 	}
 	gd.Configure(model.DefaultSettings())
 	bans, err := st.Bans(time.Now())
@@ -214,6 +229,21 @@ func (g *Guard) Identify(a netip.Addr) Visitor {
 	return v
 }
 
+// Hidden describes a visitor whose trusted proxy didn't say who they are. All
+// that is known is the proxy's address, which earns them nothing.
+func (g *Guard) Hidden(proxy netip.Addr) Visitor {
+	return Visitor{Addr: proxy.Unmap().WithZone(""), Kind: netid.Gateway, unnamed: true}
+}
+
+// Again looks up a visitor who is already connected, in case the settings or
+// the location data have changed.
+func (g *Guard) Again(v Visitor) Visitor {
+	if v.unnamed {
+		return v
+	}
+	return g.Identify(v.Addr)
+}
+
 // IsTrustedProxy reports whether an address may tell us who the visitor is.
 func (g *Guard) IsTrustedProxy(a netip.Addr) bool {
 	return contains(g.cfg.Load().proxies, a.Unmap())
@@ -240,7 +270,7 @@ func (g *Guard) Check(v Visitor, p Policy) (reason, detail string) {
 	if reason, detail = g.CheckAddress(v); reason != "" {
 		return reason, detail
 	}
-	if p.Access != nil && !p.Access.Permits(v.Addr) {
+	if p.Access != nil && !p.Access.Permits(v) {
 		return ReasonAccess, ""
 	}
 	if v.Exempt() || p.Geo.Mode == model.GeoOff && len(p.Geo.BlockedASNs) == 0 {
@@ -331,7 +361,14 @@ func (g *Guard) Ban(p netip.Prefix, d time.Duration, source, reason string) (sto
 	if g.class.Classify(p.Addr()) == netid.Public {
 		b.Country = g.geo.Lookup(p.Addr()).Country
 	}
-	g.remember(p, b.ExpiresAt)
+	return g.put(b)
+}
+
+func (g *Guard) put(b store.Ban) (store.Ban, error) {
+	g.remember(b.Prefix, b.ExpiresAt)
+	if g.OnChange != nil {
+		g.OnChange()
+	}
 	return g.store.PutBan(b)
 }
 
@@ -355,12 +392,25 @@ func (g *Guard) Unban(id int64) (netip.Prefix, error) {
 	return p, nil
 }
 
-const maxBan = 30 * 24 * time.Hour
+const (
+	maxBan = 30 * 24 * time.Hour
+	// plantedBan is long enough to slow an attacker down, and short enough not
+	// to matter much to somebody who was tricked.
+	plantedBan = 5 * time.Minute
+)
 
 // Record counts misbehaviour and bans the address once it passes the limit.
 // Local addresses are never banned, and neither is a gateway, because that
 // would shut out every visitor behind it.
-func (g *Guard) Record(v Visitor, kind Strike) {
+func (g *Guard) Record(v Visitor, kind Strike) { g.record(v, kind, false) }
+
+// RecordPlanted is Record for a request that a page on another website may have
+// made the visitor's browser send. It counts, because an attacker can make any
+// request look like that, but a ban that rests only on such requests is short
+// and doesn't make later ones longer.
+func (g *Guard) RecordPlanted(v Visitor, kind Strike) { g.record(v, kind, true) }
+
+func (g *Guard) record(v Visitor, kind Strike, planted bool) {
 	c := g.cfg.Load()
 	if !c.ban.Enabled || v.Exempt() || v.Kind != netid.Public || contains(c.proxies, v.Addr) {
 		return
@@ -370,9 +420,9 @@ func (g *Guard) Record(v Visitor, kind Strike) {
 	k := strikeKey{Key(v.Addr), kind}
 
 	g.strikeMu.Lock()
-	times := append(g.strikes[k], now)
+	times := append(g.strikes[k], strike{now, planted})
 	cut := now.Add(-time.Duration(c.ban.WindowMinutes) * time.Minute)
-	for len(times) > 0 && times[0].Before(cut) {
+	for len(times) > 0 && times[0].at.Before(cut) {
 		times = times[1:]
 	}
 	if len(times) < limit {
@@ -386,18 +436,23 @@ func (g *Guard) Record(v Visitor, kind Strike) {
 	// Refuse the address at once, then work out the final length without
 	// making the request wait for the database.
 	base := time.Duration(c.ban.BanMinutes) * time.Minute
+	brief := !slices.ContainsFunc(times, func(s strike) bool { return !s.planted })
+	if brief {
+		base = min(base, plantedBan)
+	}
 	t := now.Add(base)
 	g.remember(k.key, &t)
 	g.wg.Go(func() {
 		d := base
-		if c.ban.Escalate {
+		if c.ban.Escalate && !brief {
 			n, err := g.store.PriorBans(k.key, now.AddDate(0, 0, -30))
 			if err != nil {
 				g.log.Error("read ban history", "err", err)
 			}
 			d = time.Duration(math.Min(float64(base)*math.Pow(2, float64(n)), float64(max(base, maxBan))))
 		}
-		b, err := g.Ban(k.key, d, "auto", strikeText[kind])
+		until := now.UTC().Add(d)
+		b, err := g.put(store.Ban{Prefix: k.key, Source: "auto", Reason: strikeText[kind], Country: v.Country, CreatedAt: now.UTC(), ExpiresAt: &until, Brief: brief})
 		if err != nil {
 			g.log.Error("save ban", "err", err)
 			return
@@ -428,7 +483,7 @@ func (g *Guard) Sweep() {
 	cut := now.Add(-time.Duration(g.cfg.Load().ban.WindowMinutes) * time.Minute)
 	g.strikeMu.Lock()
 	for k, ts := range g.strikes {
-		if ts[len(ts)-1].Before(cut) {
+		if ts[len(ts)-1].at.Before(cut) {
 			delete(g.strikes, k)
 		}
 	}

@@ -93,7 +93,7 @@ func (c *client) setup() {
 
 func TestOnlyTheHomeNetworkGetsIn(t *testing.T) {
 	c := newServer(t)
-	for from, want := range map[string]int{"192.168.1.5": 200, "172.17.0.1": 200, "127.0.0.1": 200, "100.90.1.1": 200, "8.8.8.8": 403, "2001:4860::1": 403} {
+	for from, want := range map[string]int{"192.168.1.5": 200, "172.17.0.1": 403, "127.0.0.1": 200, "100.90.1.1": 200, "8.8.8.8": 403, "2001:4860::1": 403} {
 		c.from = from
 		c.want(want, "GET", "/api/status", nil)
 		c.want(want, "GET", "/", nil)

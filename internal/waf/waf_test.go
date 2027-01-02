@@ -123,3 +123,45 @@ func BenchmarkOrdinaryRequest(b *testing.B) {
 		}
 	}
 }
+
+func TestBodiesThatHideAnAttack(t *testing.T) {
+	const attack = "1' UNION SELECT password FROM users--"
+	js := `{"q":"` + attack + `"}`
+	part := "--XX\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n" + attack + "\r\n--XX--\r\n"
+	block, detect := filter(t, true), filter(t, false)
+	allowLarge := filter(t, true, RuleTooLarge)
+	send := func(f *Filter, ct, body string) Result {
+		t.Helper()
+		r := httptest.NewRequest("POST", "http://a.example.com/", strings.NewReader(body))
+		r.Header.Set("User-Agent", "Mozilla/5.0")
+		r.Header.Set("Accept", "*/*")
+		if ct != "" {
+			r.Header.Set("Content-Type", ct)
+		}
+		res, err := f.Inspect(r, client, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := io.ReadAll(r.Body); string(got) != body {
+			t.Errorf("body changed: %d bytes, want %d", len(got), len(body))
+		}
+		return res
+	}
+	large := `{"p":"` + strings.Repeat("a", BodyLimit) + `","q":"` + attack + `"}`
+	for name, c := range map[string]struct{ ct, body string }{
+		"byte order mark": {"application/json", "\xef\xbb\xbf" + js},
+		"two boundaries":  {"multipart/form-data; boundary=XX; boundary=YY", part},
+		"padding":         {"application/json", large},
+		"many values":     {"application/x-www-form-urlencoded", strings.Repeat("a&", 4100) + "q=" + attack},
+	} {
+		if res := send(block, c.ct, c.body); !res.Blocked || len(res.Matches) == 0 {
+			t.Errorf("%s: %+v", name, res)
+		}
+	}
+	if res := send(detect, "application/json", "\xef\xbb\xbf"+js); !res.Hit || res.Blocked {
+		t.Errorf("log only: %+v", res)
+	}
+	if res := send(allowLarge, "application/json", large); res.Hit {
+		t.Errorf("rule ignored, but: %+v", res)
+	}
+}

@@ -49,7 +49,7 @@ function GeneralForm({ meta, saved, onSaved }: { meta: Meta; saved: S; onSaved: 
             </ol></Note>
         </Section>
         <Section title="Trusted proxies" help="Leave this empty when your router forwards ports straight here. If you put another proxy in front, such as Cloudflare, list its addresses so that Portcullis sees the real visitor.">
-          <Area label="Addresses" name="trusted_proxies" value={d.trusted_proxies.join('\n')} onChange={(v) => set({ trusted_proxies: v.endsWith('\n') ? [...lines(v), ''] : lines(v) })} help="One address or range per line. Anyone at these addresses can claim to be any visitor." />
+          <Area label="Addresses" name="trusted_proxies" value={d.trusted_proxies.join('\n')} onChange={(v) => set({ trusted_proxies: v.endsWith('\n') ? [...lines(v), ''] : lines(v) })} help="One address or range per line. Anyone at these addresses can claim to be any visitor. If a proxy here doesn't say who the visitor is, they count as a stranger." />
         </Section>
         <Section title="Log">
           <NumberInput label="Keep entries for" name="log_days" min={1} max={365} value={d.log_days} onChange={(log_days) => set({ log_days })} suffix="days" help="The oldest entries go sooner if there are more than 500,000." />

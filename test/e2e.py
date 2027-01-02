@@ -95,8 +95,11 @@ def main():
     sh("docker", "cp", "pce2e-ca:/test/certs/pebble.minica.pem", f"{data}/pebble-ca.pem")
     ca_ip = json.loads(sh("docker", "inspect", "pce2e-ca"))[0]["NetworkSettings"]["Networks"]["pce2e-apps"]["IPAddress"]
 
+    # This script reaches the admin page through Docker's own address, which is
+    # refused unless it is allowed by name.
+    gateways = ",".join(json.loads(sh("docker", "network", "inspect", f"pce2e-{n}"))[0]["IPAM"]["Config"][0].get("Gateway") or f"{NETS[n][0]}.1" for n in ["apps", *NETS])
     run("main", *HARDENED, "-p", "127.0.0.1:18181:8181", "-v", f"{data}:/data", "--add-host", f"pebble:{ca_ip}",
-        "-e", "ACME_CA=https://pebble:14000/dir", "-e", "ACME_CA_ROOT=/data/pebble-ca.pem", IMAGE)
+        "-e", f"ADMIN_ALLOW={gateways}", "-e", "ACME_CA=https://pebble:14000/dir", "-e", "ACME_CA_ROOT=/data/pebble-ca.pem", IMAGE)
     for n in NETS:
         sh("docker", "network", "connect", f"pce2e-{n}", "pce2e-main")
     info = json.loads(sh("docker", "inspect", "pce2e-main"))[0]

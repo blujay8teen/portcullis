@@ -5,11 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/netip"
-	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -27,6 +26,9 @@ type request struct {
 	site    *site
 	visitor guard.Visitor
 	secure  bool
+	trusted bool   // came through a proxy the administrator trusts
+	host    string // the site name and port, tidied up
+	path    string // as it was sent, still encoded
 	entry   store.LogEntry
 }
 
@@ -98,76 +100,68 @@ func drain(w http.ResponseWriter, r *http.Request, body io.Reader) {
 // clientAddr works out who sent a request. Forwarding headers count only when
 // the connection comes from a proxy the administrator trusts, and are read
 // from the right, because everything further left can be made up.
-func (e *Engine) clientAddr(r *http.Request) netip.Addr {
+//
+// The second result is false when a trusted proxy didn't say who the visitor
+// is. The address is then the proxy's own, and must not be taken for a device
+// on the home network.
+func (e *Engine) clientAddr(r *http.Request) (addr netip.Addr, known bool) {
 	peer, _ := netip.ParseAddrPort(r.RemoteAddr)
 	ip := peer.Addr().Unmap().WithZone("")
 	if !e.guard.IsTrustedProxy(ip) {
-		return ip
+		return ip, true
 	}
+	viaInternet := !netid.IsLocal(ip)
 	hops := strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ",")
 	for i := len(hops) - 1; i >= 0; i-- {
-		a, err := netip.ParseAddr(strings.TrimSpace(hops[i]))
+		a, ok := parseHop(hops[i])
+		if !ok {
+			return ip, false
+		}
+		// A proxy out on the internet has no visitors from this home network,
+		// so a home address beyond one is made up.
+		if viaInternet && netid.IsLocal(a) {
+			return ip, false
+		}
+		if !e.guard.IsTrustedProxy(a) || i == 0 {
+			return a, true
+		}
+		viaInternet = viaInternet || !netid.IsLocal(a)
+	}
+	return ip, false
+}
+
+// parseHop reads one X-Forwarded-For entry. Some proxies add the port.
+func parseHop(s string) (netip.Addr, bool) {
+	s = strings.TrimSpace(s)
+	a, err := netip.ParseAddr(s)
+	if err != nil {
+		ap, err := netip.ParseAddrPort(s)
 		if err != nil {
-			return ip
+			return a, false
 		}
-		if a = a.Unmap().WithZone(""); !e.guard.IsTrustedProxy(a) {
-			return a
-		}
+		a = ap.Addr()
 	}
-	return ip
+	return a.Unmap().WithZone(""), true
 }
 
-func hostName(s string) string {
-	if h, _, err := net.SplitHostPort(s); err == nil {
-		s = h
-	}
-	return strings.ToLower(strings.TrimSuffix(s, "."))
-}
-
-// canonicalPath undoes the tricks used to slip past path rules: doubled
-// slashes, dot segments, backslashes, parameters and upper case.
-func canonicalPath(p string) string {
-	p = strings.ReplaceAll(p, `\`, "/")
-	if strings.Contains(p, ";") {
-		segs := strings.Split(p, "/")
-		for i, s := range segs {
-			segs[i], _, _ = strings.Cut(s, ";")
-		}
-		p = strings.Join(segs, "/")
-	}
-	return strings.ToLower(path.Clean("/" + p))
-}
-
-// under reports whether p is prefix or inside it, comparing whole segments.
-func under(p, prefix string) bool {
-	return prefix == "/" || p == prefix || strings.HasPrefix(p, prefix+"/")
-}
-
-// Paths no app behind this proxy should ever be asked for. Requests for them
-// come from scanners looking for leaked files or well-known holes.
-var probePrefixes = []string{
-	"/.env", "/.git", "/.svn", "/.hg", "/.aws", "/.ssh", "/.docker", "/.kube", "/.vscode", "/.idea", "/.ds_store", "/.htpasswd", "/.htaccess", "/.bash_history", "/.npmrc",
-	"/cgi-bin", "/boaform", "/hnap1", "/goform", "/setup.cgi", "/phpmyadmin", "/pma", "/myadmin", "/vendor/phpunit", "/_ignition",
-	"/solr/admin", "/actuator/env", "/actuator/heapdump", "/autodiscover/autodiscover.xml", "/owa/auth", "/ecp", "/geoserver", "/server-status",
-	"/telescope/requests", "/eval-stdin.php", "/shell.php", "/config.php.bak", "/id_rsa", "/dump.sql", "/backup.sql",
-}
-
-var wordpressPrefixes = []string{"/wp-login.php", "/wp-admin", "/wp-content", "/wp-includes", "/wp-config.php", "/xmlrpc.php"}
-
-func isProbe(p, app string) bool {
-	for _, x := range probePrefixes {
-		if under(p, x) || (strings.HasPrefix(x, "/.") && strings.HasPrefix(p, x+".")) {
-			return true
+// splitHost separates the site name from the port. It refuses anything that
+// isn't a plain name and number, because apps put this text in the links they
+// send people, such as the one in a password reset email.
+func splitHost(s string) (host, port string, ok bool) {
+	host = s
+	if i := strings.LastIndexByte(s, ':'); i >= 0 {
+		host, port = s[:i], s[i+1:]
+		if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+			return "", "", false
 		}
 	}
-	if app != "wordpress" {
-		for _, x := range wordpressPrefixes {
-			if under(p, x) {
-				return true
-			}
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	for i := 0; i < len(host); i++ {
+		if c := host[i]; c != '.' && c != '-' && c != '_' && (c < '0' || c > '9') && (c < 'a' || c > 'z') {
+			return "", "", false
 		}
 	}
-	return false
+	return host, port, host != ""
 }
 
 func (e *Engine) handler(secure bool) http.Handler {
@@ -178,12 +172,24 @@ func (e *Engine) handler(secure bool) http.Handler {
 		start := time.Now()
 		raw := r.Body // before any wrapper that extends its deadline
 		snap := e.snap.Load()
-		ip := e.clientAddr(r)
-		host := hostName(r.Host)
-		q := &request{site: snap.find(host), visitor: e.guard.Identify(ip), secure: secure}
-		v := q.visitor
+		ip, known := e.clientAddr(r)
+		v := e.guard.Identify(ip)
+		if !known {
+			v = e.guard.Hidden(ip)
+		}
+		host, port, ok := splitHost(r.Host)
+		q := &request{site: snap.find(host), visitor: v, secure: secure, host: host, path: r.URL.EscapedPath()}
+		if port != "" {
+			q.host += ":" + port
+		}
+		shown := host
+		if !ok {
+			shown = r.Host
+		}
+		peer, _ := netip.ParseAddrPort(r.RemoteAddr)
+		q.trusted = e.guard.IsTrustedProxy(peer.Addr())
 		q.entry = store.LogEntry{
-			At: start, Kind: "http", Host: host, Method: r.Method, Path: r.URL.Path, IP: ip.String(),
+			At: start, Kind: "http", Host: shown, Method: r.Method, Path: r.URL.Path, IP: ip.String(),
 			Country: v.Country, ASN: v.ASN, Network: v.Network, UserAgent: r.UserAgent(), Action: "allowed",
 		}
 		rec := &recorder{ResponseWriter: w}
@@ -196,13 +202,20 @@ func (e *Engine) handler(secure bool) http.Handler {
 			q.entry.Action, q.entry.Reason, q.entry.Detail = "blocked", reason, detail
 		}
 		drop := func() { panic(http.ErrAbortHandler) } // closes the connection without an answer
+		strike := func(kind guard.Strike) {
+			if planted(r, secure, ok) {
+				e.guard.RecordPlanted(v, kind)
+			} else {
+				e.guard.Record(v, kind)
+			}
+		}
 
 		if q.site == nil || (secure && q.site.host.TLS.Mode == "off") {
 			if reason, detail := e.guard.CheckAddress(v); reason != "" {
 				block(reason, detail)
 				drop()
 			}
-			e.guard.Record(v, guard.StrikeProbe)
+			strike(guard.StrikeProbe)
 			block(guard.ReasonUnknownHost, "")
 			drop()
 		}
@@ -219,7 +232,7 @@ func (e *Engine) handler(secure bool) http.Handler {
 		}
 		if s.rate != nil && !e.guard.Allow(s.target, v, *s.rate) {
 			block(guard.ReasonRate, "")
-			e.guard.Record(v, guard.StrikeRate)
+			strike(guard.StrikeRate)
 			rec.Header().Set("Retry-After", "5")
 			errorPage(rec, http.StatusTooManyRequests)
 			return
@@ -229,10 +242,10 @@ func (e *Engine) handler(secure bool) http.Handler {
 			errorPage(rec, http.StatusMethodNotAllowed)
 			return
 		}
-		canon := canonicalPath(r.URL.Path)
-		if s.host.Security.BlockExploits && isProbe(canon, s.host.App) {
+		paths, hostile := readings(r.URL.EscapedPath())
+		if s.host.Security.BlockExploits && slices.ContainsFunc(paths, func(p string) bool { return isProbe(p, s.host.App) }) {
 			block(guard.ReasonProbe, "")
-			e.guard.Record(v, guard.StrikeProbe)
+			strike(guard.StrikeProbe)
 			errorPage(rec, http.StatusNotFound)
 			return
 		}
@@ -240,20 +253,21 @@ func (e *Engine) handler(secure bool) http.Handler {
 			http.Redirect(rec, r, "https://"+host+r.URL.RequestURI(), http.StatusPermanentRedirect)
 			return
 		}
-		proxy := s.proxy
-		for _, rt := range s.routes {
-			if !under(canon, rt.path) {
-				continue
-			}
-			if rt.action == "deny" || (rt.action == "lan_only" && v.Kind != netid.LAN) {
+		for _, p := range paths {
+			if rt := s.match(p); rt != nil && (rt.action == "deny" || (rt.action == "lan_only" && v.Kind != netid.LAN)) {
 				block(guard.ReasonPath, rt.path)
 				errorPage(rec, http.StatusForbidden)
 				return
 			}
-			if rt.proxy != nil {
-				proxy = rt.proxy
-			}
-			break
+		}
+		if hostile {
+			block(guard.ReasonProbe, "")
+			errorPage(rec, http.StatusBadRequest)
+			return
+		}
+		proxy := s.proxy
+		if rt := s.match(canonicalPath(r.URL.Path)); rt != nil && rt.proxy != nil {
+			proxy = rt.proxy
 		}
 		if limit := int64(s.host.MaxBodyMB) << 20; limit > 0 {
 			if r.ContentLength > limit {
@@ -268,8 +282,24 @@ func (e *Engine) handler(secure bool) http.Handler {
 			r.Body = &bodyWatch{r.Body, http.NewResponseController(w)}
 		}
 		if s.filter != nil {
-			peer, _ := netip.ParseAddrPort(r.RemoteAddr)
+			upload := r.Body != nil && r.Body != http.NoBody
+			if upload {
+				limit := maxInspections
+				if v.Exempt() {
+					limit = 0
+				}
+				if !e.inspecting.Acquire(ip, limit, 0) {
+					block(guard.ReasonRate, "")
+					strike(guard.StrikeRate)
+					rec.Header().Set("Retry-After", "5")
+					errorPage(rec, http.StatusTooManyRequests)
+					return
+				}
+			}
 			res, err := s.filter.Inspect(r, ip, int(peer.Port()))
+			if upload {
+				e.inspecting.Release(ip)
+			}
 			if err != nil {
 				// The body couldn't be read or parsed, so it can't be passed on whole.
 				var tooBig *http.MaxBytesError
@@ -287,21 +317,36 @@ func (e *Engine) handler(secure bool) http.Handler {
 				if !res.Blocked {
 					q.entry.Action = "flagged"
 				} else {
-					e.guard.Record(v, guard.StrikeWAF)
+					strike(guard.StrikeWAF)
 					drain(w, r, raw)
 					errorPage(rec, http.StatusForbidden)
 					return
 				}
 			}
 		}
-		proxy.ServeHTTP(rec, r.WithContext(context.WithValue(r.Context(), ctxKey{}, q)))
+		ctx, cancel := context.WithCancel(context.WithValue(r.Context(), ctxKey{}, q))
+		defer cancel()
+		defer e.track(q, cancel)()
+		proxy.ServeHTTP(rec, r.WithContext(ctx))
 	})
 }
 
-// Headers a visitor could use to pretend to be someone else, or to make an app
-// answer for a different path than the one that was checked.
-var spoofable = []string{"X-Real-Ip", "X-Client-Ip", "X-Cluster-Client-Ip", "True-Client-Ip", "Cf-Connecting-Ip", "Fastly-Client-Ip",
-	"X-Original-Url", "X-Rewrite-Url", "X-Original-Forwarded-For", "X-Forwarded", "X-Forwarded-Port", "X-Forwarded-Server", "X-Forwarded-Prefix", "X-Forwarded-Ssl", "Proxy"}
+// maxInspections is how many uploads from one visitor the attack filter works
+// on at once. Inspecting a large one takes about a second of processor time.
+const maxInspections = 16
+
+// planted reports whether a request may have been sent by a page on another
+// website that the visitor happened to open, rather than by choice. Such a page
+// could otherwise get somebody banned. Browsers don't say where a plain http
+// request came from, so any that names a site might be one.
+func planted(r *http.Request, secure, named bool) bool {
+	if !secure {
+		host, _, _ := splitHost(r.Host)
+		_, err := netip.ParseAddr(host)
+		return named && err != nil
+	}
+	return r.Header.Get("Sec-Fetch-Site") == "cross-site"
+}
 
 func (e *Engine) reverseProxy(s *site, up model.Upstream) *httputil.ReverseProxy {
 	target := up.URL()
@@ -315,15 +360,13 @@ func (e *Engine) reverseProxy(s *site, up model.Upstream) *httputil.ReverseProxy
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			q := from(pr.In)
 			pr.SetURL(target)
-			pr.Out.Host = pr.In.Host
+			pr.Out.Host = q.host
 			h := pr.Out.Header
-			for _, k := range spoofable {
-				h.Del(k)
-			}
+			stripSpoofed(h, q.trusted)
 			ip := q.visitor.Addr.String()
 			h.Set("X-Forwarded-For", ip)
 			h.Set("X-Real-Ip", ip)
-			h.Set("X-Forwarded-Host", pr.In.Host)
+			h.Set("X-Forwarded-Host", q.host)
 			h.Set("X-Forwarded-Proto", map[bool]string{true: "https", false: "http"}[q.secure])
 			setHeaders(h, s.host.RequestHeaders)
 		},
@@ -371,11 +414,10 @@ func (e *Engine) watchLogin(q *request, res *http.Response) {
 	// refused, so only requests that carried a password count.
 	attempt := q.entry.Method == http.MethodPost || strings.HasPrefix(strings.ToLower(res.Request.Header.Get("Authorization")), "basic ")
 	if len(s.login) > 0 {
-		canon, hit := canonicalPath(q.entry.Path), false
-		for _, p := range s.login {
-			hit = hit || under(canon, p)
-		}
-		attempt = attempt && hit
+		paths, _ := readings(q.path)
+		attempt = attempt && slices.ContainsFunc(paths, func(p string) bool {
+			return slices.ContainsFunc(s.login, func(l string) bool { return under(p, l) })
+		})
 	}
 	if !attempt {
 		return

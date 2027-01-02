@@ -23,8 +23,8 @@ function Editor({ saved, onSaved }: { saved: Settings; onSaved: (s: Settings) =>
   if (!d) return null
   const ban = (p: Partial<Settings['ban']>) => set((x) => ({ ...x, ban: { ...x.ban, ...p } }))
   const save = async () => {
-    const { ban: b, waf_mode, waf_paranoia, waf_threshold, rate_enabled, rate, max_conns_per_ip, never_block } = d
-    const out = await api<Settings>('PUT', '/settings', { ban: b, waf_mode, waf_paranoia, waf_threshold, rate_enabled, rate, max_conns_per_ip, never_block })
+    const { ban: b, waf_mode, waf_paranoia, waf_threshold, rate_enabled, rate, max_conns_per_ip, max_conns, never_block } = d
+    const out = await api<Settings>('PUT', '/settings', { ban: b, waf_mode, waf_paranoia, waf_threshold, rate_enabled, rate, max_conns_per_ip, max_conns, never_block })
     reset(out); onSaved(out); toast('Protection saved')
   }
   const times = [...new Set([15, 60, 240, 1440, 10080, 43200, d.ban.ban_minutes])].sort((a, b) => a - b)
@@ -55,7 +55,7 @@ function Editor({ saved, onSaved }: { saved: Settings; onSaved: (s: Settings) =>
             <Toggle label="Make repeat bans longer" checked={d.ban.escalate} onChange={(escalate) => ban({ escalate })} help="Doubles the time for each ban in the last 30 days, up to 30 days." />
             <h3>Ban after this many</h3>
             <div className="grid">
-              {row('Failed sign-ins', 'login_failures', 'On hosts that watch their sign-in page.')}
+              {row('Failed sign-ins', 'login_failures', 'Only on hosts where you turned this on.')}
               {row('Attack paths or unknown sites', 'probes', 'Requests for paths such as /.env.')}
               {row('Attack filter blocks', 'waf_hits', 'Counts only while the filter is set to block.')}
               {row('Requests over the limit', 'rate_hits', 'Requests refused for being too fast.')}
@@ -73,6 +73,7 @@ function Editor({ saved, onSaved }: { saved: Settings; onSaved: (s: Settings) =>
             </>
           )}
           <NumberInput label="Open connections" name="max_conns_per_ip" min={10} value={d.max_conns_per_ip} onChange={(max_conns_per_ip) => set({ max_conns_per_ip })} suffix="per visitor" />
+          <NumberInput label="Open connections, everyone" name="max_conns" min={100} value={d.max_conns} onChange={(max_conns) => set({ max_conns })} suffix="in total" help="Stops a flood from many addresses using up your server. Your home network always gets in." />
         </div>
       </Section>
       <Section title="Never block" help="These addresses skip the geofilter, blocklists, bans and limits. Access lists still apply.">
